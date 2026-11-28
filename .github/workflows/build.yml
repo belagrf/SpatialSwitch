@@ -24,6 +24,25 @@ jobs:
           $expect = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '' }
           ./scripts/package.ps1 -ExpectVersion $expect
 
+      # catches crash-on-start regressions before anything is published: start hidden with a throwaway settings
+      # folder, check it is still running, ask it to quit, and require a clean start and stop in its log
+      - name: Smoke test (start hidden, then --quit)
+        shell: pwsh
+        run: |
+          $cfg = Join-Path $env:RUNNER_TEMP 'spatialswitch-smoke'
+          $exe = (Resolve-Path bin/SpatialSwitch.exe).Path
+          $app = Start-Process $exe -ArgumentList '--tray', '--settings', $cfg -PassThru
+          Start-Sleep -Seconds 8
+          if ($app.HasExited) { throw "SpatialSwitch exited right after starting (exit code $($app.ExitCode))" }
+          $quit = Start-Process $exe -ArgumentList '--quit' -PassThru
+          $quit.WaitForExit(30000) | Out-Null
+          if (-not $app.WaitForExit(30000)) { Stop-Process -Id $app.Id -Force; throw 'SpatialSwitch did not quit on --quit' }
+          $log = Join-Path $cfg 'spatialswitch.log'
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern '  start v' -Quiet)) { throw 'no start line in the log' }
+          if (-not (Select-String -Path $log -Pattern '  stop$' -Quiet)) { throw 'no clean stop in the log' }
+          if (Select-String -Path $log -Pattern 'poll error|failed:' -Quiet) { throw 'errors in the log' }
+
       - uses: actions/upload-artifact@v7
         with:
           name: SpatialSwitch
