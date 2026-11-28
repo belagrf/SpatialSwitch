@@ -1,5 +1,6 @@
 # build output and the downloaded NirSoft package (fetched by scripts\get-soundvolumeview.cmd)
 bin/
+dist/
 obj/
 
 # editor / OS noise

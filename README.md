@@ -11,6 +11,31 @@ Works with any spatial format Windows knows — Dolby Atmos, Windows Sonic, DTS 
 plain stereo — because it delegates the switch to NirSoft's SoundVolumeView, which accepts format names
 and GUIDs alike.
 
+## Install
+
+Download one of these from the [latest release](https://github.com/belagrf/SpatialSwitch/releases/latest):
+
+- **`SpatialSwitch-<version>-setup.exe`**: installs for your Windows account only (no administrator rights),
+  adds a Start menu entry and an uninstaller, and updates a running copy in place.
+- **`SpatialSwitch-<version>-portable.zip`**: unzip anywhere and run `SpatialSwitch.exe`.
+
+Both include NirSoft's SoundVolumeView, unmodified, as its license allows. The downloads are not code-signed
+yet, so the first time Windows may show *"Windows protected your PC"*: choose **More info → Run anyway**.
+Each release lists SHA-256 checksums in `SHA256SUMS.txt`.
+
+## Use
+
+1. **Add your games.** *Add program…* picks the game's `.exe`; *Add running program…* lists what is open
+   right now (start the game first). [docs/known-games.md](docs/known-games.md) lists which games belong here.
+2. **Pick the two formats.** *While one runs* is usually *Off (plain stereo)* for games with their own 3D
+   audio; *Otherwise* is your everyday format. Changes apply immediately; there is no Save button.
+3. **Close the window.** SpatialSwitch keeps running in the notification area. Click the icon to open it;
+   right-click for *Switch automatically*, *Set spatial sound now* (any installed format, one click) and *Quit*.
+
+The band at the top of the window always shows what you hear right now: blue for a spatial format, grey for
+plain stereo, amber while a program from your list is holding the format, red when something needs attention.
+The tray icon gets the same amber or red dot.
+
 ## Why this exists
 
 Windows Spatial Sound is a property of the **output device**, not of the app. There is no per-app
@@ -20,25 +45,25 @@ SpatialSwitch does the next best thing: it flips the device's format on the time
 each program gets the format you want for as long as it runs.
 
 Typical use: a game that ships its own binaural HRTF (Valorant, CS2, Overwatch 2's in-engine Atmos …)
-should not have a second spatializer layered on top — the two smear each other's cues. Watch the game,
-set *active format = Off*, and keep your Atmos/Sonic/DTS for everything else without ever touching
+should not have a second spatializer layered on top — the two smear each other's cues. Add the game,
+set *While one runs* to *Off*, and keep your Atmos/Sonic/DTS for everything else without ever touching
 Settings again. See [docs/known-games.md](docs/known-games.md) for which games belong on the list — and
 which ones are built for Windows Spatial Sound and should be left alone.
 
 ## Features
 
-- Watch any number of programs by executable name (pick a file, or pick from running processes)
-- Any spatial format for the "active" and the "restore" state, including *Off*
+- Watch any number of programs by executable name; the list shows which of them are running right now
+- Any spatial format for both states, including *Off*
 - The format lists show only what is **installed on your PC**: Windows Sonic (built in) plus every spatial
   encoder that Store packages such as Dolby Access or DTS Sound Unbound register (read from their package
   manifests — the same source the Settings app uses). You can still type any name or GUID.
 - Every switch is **verified by reading the device back** — SoundVolumeView reports success even for a
-  format that isn't installed, so SpatialSwitch checks the result and logs a warning instead of pretending it worked
-- First start adopts whatever format your device currently uses as the restore format
+  format that isn't installed, so SpatialSwitch checks the result and says so instead of pretending it worked
+- First start adopts whatever format your device currently uses as the *Otherwise* format
 - Edge-triggered: only acts on transitions, so manual changes are respected
-- Sign-out / shutdown aware: never blocks Windows from ending the session, and puts the restore format back on the way out
+- Sign-out / shutdown aware: never blocks Windows from ending the session, and switches back on the way out
 - Self-healing start: if it was not running when the last watched program exited (crash, kill, power loss) and the
-  device is still on the "active" format, the restore format is put back at the next start (any other format you
+  device is still on the *While one runs* format, it switches back at the next start (any other format you
   picked by hand in the meantime is left alone)
 - Sign-in friendly: when started less than three minutes after boot or sign-in (Fast Startup included) it waits 15 s
   and retries until the configured device is reported, so the autostart never adopts a wrong device or format while
@@ -46,20 +71,17 @@ which ones are built for Windows Spatial Sound and should be left alone.
 - Crash-safe settings: written atomically; an unreadable file is kept as `settings.xml.bad` instead of being overwritten
 - Loud about its state: the log says which settings file was loaded and how many programs are watched; a one-line
   start breadcrumb goes to `%TEMP%\spatialswitch-start.txt` even if the log itself cannot be written
-- Tray icon with quick actions; window hides to the tray; single instance
-- "Start with Windows" (hidden), optional restore-on-exit, log file
-- Lightweight: single ~150 KB executable (mostly the icon) on .NET Framework 4.8 (built into Windows), ~8 MB RAM hidden,
+- Sharp on high-DPI displays; single instance; "Start with Windows" (hidden in the tray)
+- Lightweight: single ~300 KB executable on .NET Framework 4.8 (built into Windows), ~8 MB RAM hidden,
   one process-list scan per second (≈0.2 % of one core), no services, no admin rights
 
 ## Requirements
 
-- Windows 10/11 with .NET Framework 4.8 (present on every current Windows)
-- [SoundVolumeView](https://www.nirsoft.net/utils/sound_volume_view.html) by NirSoft, version 2.48 or
-  newer (its `/SetSpatial` command was updated for Windows 11 25H2 in 2.48; the download script and the log warn
-  about older builds). It is freeware and is **not** included in this repository — run
-  `scripts\get-soundvolumeview.cmd` to download it into `bin\` (see `third_party/NOTICE.md`).
+- Windows 10/11 x64, or Windows 11 on ARM64, with .NET Framework 4.8 (every current Windows has it)
 - Whatever spatial format you want to switch *to* must already be installed/licensed on the device
-  (Dolby Atmos for Headphones requires the Dolby Access app; Windows Sonic is built in).
+  (Dolby Atmos for Headphones requires the Dolby Access app; Windows Sonic is built in)
+- [SoundVolumeView](https://www.nirsoft.net/utils/sound_volume_view.html) 2.48 or newer next to
+  `SpatialSwitch.exe` — included in the installer and the zip; only needed separately when building from source
 
 ## Build
 
@@ -69,22 +91,27 @@ No SDK needed — the C# compiler ships with Windows:
 scripts\build.cmd
 ```
 
-produces `bin\SpatialSwitch.exe`. Then `scripts\get-soundvolumeview.cmd` puts `SoundVolumeView.exe` next
-to it. Run `bin\SpatialSwitch.exe`.
+produces `bin\SpatialSwitch.exe`. `scripts\get-soundvolumeview.cmd` downloads SoundVolumeView next to it
+(it is not committed here; see `third_party/NOTICE.md`). Run `bin\SpatialSwitch.exe`.
+
+`scripts\package.ps1` builds the release files into `dist\` — the installer, the portable zip and
+`SHA256SUMS.txt` — and needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`).
+GitHub Actions (`.github/workflows/build.yml`) runs the same script on every push; pushing a tag `vX.Y.Z`
+publishes the release with the notes from `docs/release-notes-vX.Y.Z.md`.
 
 The icon (`src\icon.ico`, 16–256 px) is generated by `scripts\make-icon.ps1` — no graphics tools needed to
 change it.
 
 ## Configuration
 
-Everything is set in the window: watched programs, output device, active format, restore format,
-autostart. Settings are stored in `%APPDATA%\SpatialSwitch\settings.xml`, the log in
-`%APPDATA%\SpatialSwitch\spatialswitch.log` (trimmed to its newer half at 1 MB).
+Everything is set in the window. Settings are stored in `%APPDATA%\SpatialSwitch\settings.xml`, the log in
+`%APPDATA%\SpatialSwitch\spatialswitch.log` (trimmed to its newer half at 1 MB; *Open log* in the window shows it).
 
 Command line: `SpatialSwitch.exe --tray` starts hidden (this is what the autostart entry uses);
 `--settings <dir>` uses a different settings/log folder (portable use, or when `%APPDATA%` is virtualised, e.g. inside
 an MSIX-packaged host — the sandboxed copy of AppData is not the one a normally started instance sees). The folder
 is made absolute and carried into the "Start with Windows" entry, so the autostarted instance uses it too.
+`--quit` asks a running instance to quit (it switches back first); the installer uses it before replacing files.
 Launching the exe while it is already running just opens the existing instance's window.
 
 ## How the switch works
