@@ -1,0 +1,42 @@
+# Builds SpatialSwitch.exe, the portable zip and the installer on every push and pull request.
+# A pushed tag vX.Y.Z publishes them as the GitHub release vX.Y.Z (notes from docs/release-notes-vX.Y.Z.md).
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build exe, portable zip and installer
+        shell: pwsh
+        run: |
+          $expect = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '' }
+          ./scripts/package.ps1 -ExpectVersion $expect
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SpatialSwitch
+          path: dist/*
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $files = Get-ChildItem dist | ForEach-Object FullName
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { gh release upload $tag @files --clobber }
+          else { gh release create $tag @files --title "SpatialSwitch $tag" --notes-file "docs/release-notes-$tag.md" }
