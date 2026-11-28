@@ -658,9 +658,9 @@ namespace SpatialSwitch
             lstApps.SelectedIndexChanged += (o, e) => btnRemove.Enabled = lstApps.SelectedItems.Count > 0;
 
             // ── the rule ──
-            cboActive = new ComboBox { DropDownStyle = ComboBoxStyle.DropDown, Anchor = AnchorStyles.Left | AnchorStyles.Right, AccessibleName = "Format while one runs" };
-            cboRestore = new ComboBox { DropDownStyle = ComboBoxStyle.DropDown, Anchor = AnchorStyles.Left | AnchorStyles.Right, AccessibleName = "Format otherwise" };
-            cboDevice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Anchor = AnchorStyles.Left | AnchorStyles.Right, AccessibleName = "Output device" };
+            cboActive = new ComboBox { Font = Ui.Body, DropDownStyle = ComboBoxStyle.DropDown, Anchor = AnchorStyles.Left | AnchorStyles.Right, AccessibleName = "Format while one runs" };
+            cboRestore = new ComboBox { Font = Ui.Body, DropDownStyle = ComboBoxStyle.DropDown, Anchor = AnchorStyles.Left | AnchorStyles.Right, AccessibleName = "Format otherwise" };
+            cboDevice = new ComboBox { Font = Ui.Body, DropDownStyle = ComboBoxStyle.DropDownList, Anchor = AnchorStyles.Left | AnchorStyles.Right, AccessibleName = "Output device" };
             cboActive.Text = Formats.Label(s.ActiveFormat);
             cboRestore.Text = Formats.Label(s.RestoreFormat);
             foreach (var c in new[] { cboActive, cboRestore })
@@ -670,7 +670,7 @@ namespace SpatialSwitch
                 c.KeyDown += (o, e) => { if (e.KeyCode == Keys.Enter) { CommitFormats(); e.Handled = e.SuppressKeyPress = true; } };
             }
             cboDevice.SelectionChangeCommitted += (o, e) => CommitDevice();
-            var btnUseCurrent = new Button { Text = "Use current", Size = new Size(bw, btnAddExe.Height) };
+            var btnUseCurrent = new Button { Text = "Use current", Font = Ui.Body, Size = new Size(bw, btnAddExe.Height) };
             btnUseCurrent.Click += (o, e) =>
             {
                 var cur = CurrentFormat();
@@ -806,7 +806,8 @@ namespace SpatialSwitch
 
         static void AddRuleRow(TableLayoutPanel t, int row, string label, ComboBox combo, Control extra, int top)
         {
-            var l = new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, top, Ui.S(16), 0) };
+            // stretched to the row and centred, so the text lines up with the combo's text at any scaling
+            var l = new Label { Text = label, AutoSize = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0, top, Ui.S(16), 0) };
             combo.Margin = new Padding(0, top, Ui.S(12), 0);
             t.Controls.Add(l, 0, row); t.Controls.Add(combo, 1, row);
             if (extra != null) { extra.Margin = new Padding(0, top, 0, 0); extra.Anchor = AnchorStyles.Left; t.Controls.Add(extra, 2, row); }
