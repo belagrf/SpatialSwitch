@@ -22,8 +22,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("SpatialSwitch")]
 [assembly: AssemblyDescription("Switch Windows Spatial Sound automatically while selected programs run")]
 [assembly: AssemblyProduct("SpatialSwitch")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.4.1.0")]
+[assembly: AssemblyFileVersion("1.4.1.0")]
 
 namespace SpatialSwitch
 {
@@ -458,6 +458,27 @@ namespace SpatialSwitch
     }
 
     /// <summary>
+    /// Windows' "Mono audio" accessibility setting. While it is in effect Windows refuses every spatial format on every output,
+    /// without giving a reason. The stored value is not always in effect: a Windows start can leave it unapplied (Settings then
+    /// shows the switch as off) and the next one apply it, so it only explains a switch that failed and predicts nothing.
+    /// </summary>
+    public static class MonoAudio
+    {
+        public static bool On
+        {
+            get
+            {
+#if TEST
+                return File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "mono.txt"));
+#else
+                try { using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Multimedia\Audio")) return k != null && Convert.ToInt32(k.GetValue("AccessibilityMonoMixState", 0)) != 0; }
+                catch { return false; }
+#endif
+            }
+        }
+    }
+
+    /// <summary>
     /// Names of the running processes. Reading them takes about 3 ms, asking only for the process IDs 0.06 ms, so the names are
     /// read again only when the IDs changed (and every 10 s, in case an ID was reused between two looks).
     /// </summary>
@@ -826,6 +847,7 @@ namespace SpatialSwitch
         readonly ToolStripMenuItem miEnabled, miSetNow;
         bool overrideActive;      // true while WE have applied the "active" format because a watched program runs
         bool lastApplyFailed;     // the last switch did not take effect (format probably not installed for this device)
+        bool monoBlocked;         // ... because Windows' mono audio is on; repeated as soon as that is switched off
         string lastRequested = ""; // format of the last switch, for the failure message
         bool reallyExit, populating;
         string current;           // what the device reports: format name or GUID, "" = Off; null = not known / device not found
@@ -1244,7 +1266,7 @@ namespace SpatialSwitch
             var target = Locate(Svv.RenderDevices());
             if (target == null)
             {
-                lastApplyFailed = lastApplyMissing = true; lastRequested = format ?? "";
+                lastApplyFailed = lastApplyMissing = true; monoBlocked = false; lastRequested = format ?? "";
                 Log.Write("WARNING: '" + Formats.Label(format) + "' not applied - output device not found");
                 return false;
             }
@@ -1272,7 +1294,9 @@ namespace SpatialSwitch
             deviceQueried = true;
             current = after == null ? null : Formats.FromGuid(after);
             lastApplyFailed = !ok; lastRequested = format ?? "";
-            if (!ok) Log.Write("WARNING: '" + Formats.Label(format) + "' did not take effect — device still reports " + (current == null ? "nothing (device not found)" : Formats.Label(current)) + ". Is that format installed and valid for this device?");
+            monoBlocked = !ok && after == "" && MonoAudio.On;
+            if (!ok) Log.Write("WARNING: '" + Formats.Label(format) + "' did not take effect — device still reports " + (current == null ? "nothing (device not found)" : Formats.Label(current))
+                + (monoBlocked ? ". Windows' mono audio is on, which blocks every spatial format: turn it off in Settings > Accessibility > Audio" : ". Is that format installed and valid for this device?"));
             return ok;
         }
 
@@ -1420,7 +1444,7 @@ namespace SpatialSwitch
             var old = device;
             s.DeviceId = d.Id; s.DeviceItemId = d.ItemId; s.DeviceSubstituteId = ""; s.Save();
             Log.Write("device set: " + d.Id);
-            lastApplyFailed = false; owed = null;
+            lastApplyFailed = monoBlocked = false; owed = null;
             // device changed while a watched program runs: hand the override over instead of stranding the old device on it
             if (overrideActive && Svv.Available && (old == null || old.Target != d.Target))
             {
@@ -1494,6 +1518,11 @@ namespace SpatialSwitch
             // output, look again by ourselves - soon at first, then less and less often
             else if ((owed != null || listEmpty || !Endpoints.Watching) && unchecked(Environment.TickCount - lastLook) > lookDelay) { look = true; lookDelay = Math.Min(lookDelay * 2, MaxLook); }
             if (look) { lastLook = Environment.TickCount; DevicesChanged(); }
+            if (monoBlocked && !MonoAudio.On)
+            {
+                Log.Write("mono audio was switched off -> applying " + Formats.Label(lastRequested) + " again");
+                Apply(lastRequested); UpdateState();
+            }
             if (!s.WatchingEnabled) return;
             bool any = running.Count > 0;
             if (any && !overrideActive)
@@ -1560,7 +1589,9 @@ namespace SpatialSwitch
             else if (lastApplyFailed)
             {
                 mood = Mood.Problem; title = fmt;
-                detail = "Couldn't switch to " + Formats.Label(lastRequested) + ". It may not be available for this device; the log has details.";
+                detail = monoBlocked
+                    ? "Couldn't switch to " + Formats.Label(lastRequested) + " because Mono audio is on in Windows. Turn it off in Settings > Accessibility > Audio."
+                    : "Couldn't switch to " + Formats.Label(lastRequested) + ". It may not be available for this device; the log has details.";
             }
             else if (!s.WatchingEnabled)
             {

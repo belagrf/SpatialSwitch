@@ -2,6 +2,7 @@
 //   devices.txt   one output per line: endpoint ID|name|adapter|state|default|spatial format GUID  (/SetSpatial edits it)
 //   calls.txt     every /SetSpatial call
 //   failnext.txt  number of /scomma calls that fail
+//   mono.txt      while it exists, spatial formats are silently refused (like Windows does with mono audio on)
 //   force.txt     format GUID that /SetSpatial sets, whatever was asked for
 using System;
 using System.Collections.Generic;
@@ -37,7 +38,7 @@ static class FakeSoundVolumeView
         {
             File.AppendAllText(At("calls.txt"), args[1] + " -> '" + args[2] + "'" + Environment.NewLine);
             var target = rows.FirstOrDefault(r => r[0] == args[1] || FriendlyId(r) == args[1]);
-            if (target == null) return 0;   // like the real one: "success" although nothing happened
+            if (target == null || (File.Exists(At("mono.txt")) && args[2] != "")) return 0;   // like the real one: "success" although nothing happened
             target[5] = File.Exists(At("force.txt")) ? File.ReadAllText(At("force.txt")).Trim()
                 : args[2] == "" || args[2].StartsWith("{") ? args[2]
                 : args[2].StartsWith("Dolby Atmos") ? "{1459AC38-3875-49BF-BB59-0FE80F4D395D}"

@@ -55,7 +55,7 @@ function Calls { if (Test-Path "$t\calls.txt") { Get-Content "$t\calls.txt" } }
 function Config($name, $itemId = '', $active = '', $restore = 'Dolby Atmos for Headphones', $extra = '') {
     if (Test-Path "$t\cfg") { Remove-Item "$t\cfg" -Recurse -Force }
     New-Item -ItemType Directory "$t\cfg" | Out-Null
-    foreach ($f in 'calls.txt', 'changed.flag', 'failnext.txt', 'force.txt', 'away.txt') { if (Test-Path "$t\$f") { Remove-Item "$t\$f" } }
+    foreach ($f in 'calls.txt', 'changed.flag', 'failnext.txt', 'force.txt', 'mono.txt', 'away.txt') { if (Test-Path "$t\$f") { Remove-Item "$t\$f" } }
     $id = if ($itemId) { "<DeviceItemId>$itemId</DeviceItemId>" }
     Set-Content "$t\cfg\settings.xml" "<?xml version=`"1.0`"?><Settings><WatchedProcesses><string>FakeGame.exe</string></WatchedProcesses><DeviceId>$chip\Device\$name\Render</DeviceId>$id<ActiveFormat>$active</ActiveFormat><RestoreFormat>$restore</RestoreFormat><StartWithWindows>false</StartWithWindows><PollMs>500</PollMs><TrayHintShown>true</TrayHintShown>$extra</Settings>"
 }
@@ -175,6 +175,14 @@ try {
     Scenario 'Windows sets another format than requested' {
         Outputs (Output $mine 'HyperX' ''); Config 'HyperX' $mine 'DTS Headphone:X' ''; App; Set-Content "$t\force.txt" $atmos
         Game; Check 'reported as a failure' { Logged "'DTS Headphone:X' did not take effect" }; Check 'Atmos keeps its name' { -not (Setting LearnedFormats) }; EndGame; Quit
+    }
+    Scenario 'Mono audio blocks spatial sound after a game' {
+        Outputs (Output $mine 'HyperX'); Config 'HyperX' $mine; App; Game; Set-Content "$t\mono.txt" ''; EndGame
+        Check 'reason given' { Logged "Windows' mono audio is on" }; Start-Sleep 2; Check 'not hammering' { @(Calls).Count -eq 2 }
+        Remove-Item "$t\mono.txt"; Check 'Atmos as soon as mono is off' { (FormatOf $mine) -eq $atmos }; Quit
+    }
+    Scenario 'Mono setting stored but not in effect' {
+        Outputs (Output $mine 'HyperX'); Config 'HyperX' $mine; App; Game; EndGame; Check 'no complaint when Atmos works' { (FormatOf $mine) -eq $atmos -and -not (Logged 'mono') }; Quit
     }
     Scenario 'Format with an unknown GUID' {
         Outputs (Output $mine 'HyperX' ''); Config 'HyperX' $mine 'DTS Headphone:X' ''; App

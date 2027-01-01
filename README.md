@@ -145,6 +145,15 @@ exactly one output is left on the same adapter, that one is used in its place. T
 original is used again when it returns. An output that is only unplugged or disabled is waited for, and SpatialSwitch
 never picks between several candidates: the window then asks you to choose. Changes arrive as Windows device notifications, not by polling.
 
+## If a spatial format does not turn on
+
+SpatialSwitch shows a red band and writes the reason to the log. Common causes:
+
+- **Mono audio** (Windows Settings > Accessibility > Audio) is on. Windows then refuses every spatial format on every output.
+  The stored setting is not applied at every Windows start, so this can come and go between restarts; switch it on and off
+  again once to be sure. SpatialSwitch says so, and switches by itself as soon as mono is off.
+- The format's app (Dolby Access, DTS Sound Unbound) is missing, or the format does not suit the output.
+
 ## Limitations
 
 - One device at a time (pick it in the window; the default render device is preselected).
