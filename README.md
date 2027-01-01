@@ -13,7 +13,13 @@ and GUIDs alike.
 
 ## Install
 
-Download one of these from the [latest release](https://github.com/belagrf/SpatialSwitch/releases/latest):
+With winget, which comes with Windows 11 and current Windows 10:
+
+```
+winget install belagrf.SpatialSwitch
+```
+
+Or download one of these from the [latest release](https://github.com/belagrf/SpatialSwitch/releases/latest):
 
 - **`SpatialSwitch-<version>-setup.exe`**: installs for your Windows account only (no administrator rights),
   adds a Start menu entry and an uninstaller, and updates a running copy in place.
