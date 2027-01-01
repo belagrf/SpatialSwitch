@@ -59,6 +59,8 @@ which ones are built for Windows Spatial Sound and should be left alone.
   manifests — the same source the Settings app uses). You can still type any name or GUID.
 - Every switch is **verified by reading the device back** — SoundVolumeView reports success even for a
   format that isn't installed, so SpatialSwitch checks the result and says so instead of pretending it worked
+- Keeps track of your output device: renaming it in Windows, a driver re-creating it, unplugging and replugging are all
+  noticed while SpatialSwitch runs (see [below](#how-the-output-device-is-found)); a switch missed while it was away is caught up
 - First start adopts whatever format your device currently uses as the *Otherwise* format
 - Edge-triggered: only acts on transitions, so manual changes are respected
 - Sign-out / shutdown aware: never blocks Windows from ending the session, and switches back on the way out
@@ -121,6 +123,15 @@ SpatialSwitch also uses `/scomma` to enumerate render devices and read the curre
 Known GUIDs: `{1459AC38-3875-49BF-BB59-0FE80F4D395D}` = Dolby Atmos for Headphones,
 `{B53D940C-B846-4831-9F76-D102B9B725A0}` = Windows Sonic for Headphones; unknown GUIDs are passed
 through verbatim, which SoundVolumeView accepts.
+
+## How the output device is found
+
+`settings.xml` keeps both identities of the chosen output, because neither is permanent: Windows' endpoint ID survives a
+rename but not a driver re-creating the output, the name path the other way round. SpatialSwitch looks for the endpoint ID
+first, then for the exact name path, and saves whichever of the two changed. If Windows says the saved output is gone and
+exactly one output is left on the same adapter, that one is used in its place. The window says so, your choice is kept, and the
+original is used again when it returns. An output that is only unplugged or disabled is waited for, and SpatialSwitch
+never picks between several candidates: the window then asks you to choose. Changes arrive as Windows device notifications, not by polling.
 
 ## Limitations
 

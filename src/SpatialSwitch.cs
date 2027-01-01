@@ -11,6 +11,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -21,8 +22,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("SpatialSwitch")]
 [assembly: AssemblyDescription("Switch Windows Spatial Sound automatically while selected programs run")]
 [assembly: AssemblyProduct("SpatialSwitch")]
-[assembly: AssemblyVersion("1.3.0.0")]
-[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
 
 namespace SpatialSwitch
 {
@@ -31,8 +32,14 @@ namespace SpatialSwitch
     public class Settings
     {
         public List<string> WatchedProcesses = new List<string>();
-        /// <summary>Command-line friendly ID of the output device (SoundVolumeView format). Empty = default render device.</summary>
+        /// <summary>Command-line friendly ID of the output device (SoundVolumeView format: adapter\Device\name\Render). Empty =
+        /// default render device. Contains the display name, so it is kept up to date when the output is renamed.</summary>
         public string DeviceId = "";
+        /// <summary>Windows' endpoint ID of the same output; survives a rename. Empty in settings files written before 1.4.0
+        /// and filled in as soon as the output is found by DeviceId.</summary>
+        public string DeviceItemId = "";
+        /// <summary>Endpoint ID of the output used while the saved one no longer exists (see DeviceFinder). Empty = none.</summary>
+        public string DeviceSubstituteId = "";
         /// <summary>Format applied while any watched program runs. Empty = spatial sound Off (plain stereo).</summary>
         public string ActiveFormat = "";
         /// <summary>Format restored when no watched program runs. Empty = spatial sound Off (plain stereo).</summary>
@@ -157,8 +164,175 @@ namespace SpatialSwitch
 
     public class AudioDevice
     {
-        public string Id; public string Name; public string Adapter; public bool IsDefault;
-        public override string ToString() { return Name + " (" + Adapter + ")" + (IsDefault ? ", Windows default" : ""); }
+        /// <summary>SoundVolumeView's friendly ID (adapter\Device\name\Render): readable, but changes with a rename and need not be unique.</summary>
+        public string Id;
+        /// <summary>Windows' endpoint ID: unique and unaffected by a rename, but replaced when a driver re-creates the output.</summary>
+        public string ItemId;
+        public string Name; public string Adapter; public bool IsDefault;
+        /// <summary>Spatial format GUID at the time of the query ("" = off).</summary>
+        public string SpatialGuid;
+        /// <summary>Identifies this output across queries.</summary>
+        public string Target { get { return string.IsNullOrEmpty(ItemId) ? Id : ItemId; } }
+        /// <summary>What to pass to SoundVolumeView: the friendly ID of the query this came from, or the endpoint ID if another
+        /// output has the same friendly ID.</summary>
+        public string Address;
+        public string Label { get { return Name + " (" + Adapter + ")"; } }
+        public override string ToString() { return Label + (IsDefault ? ", Windows default" : ""); }
+
+        const string Separator = "\\Device\\";
+        /// <summary>Adapter part of a friendly ID, "" if it has none.</summary>
+        public static string AdapterOf(string id) { int i = (id ?? "").IndexOf(Separator, StringComparison.OrdinalIgnoreCase); return i < 0 ? "" : id.Substring(0, i); }
+        /// <summary>"Name (Adapter)" from a friendly ID, for an output that is not there right now.</summary>
+        public static string LabelOf(string id)
+        {
+            string adapter = AdapterOf(id);
+            if (adapter.Length == 0) return id ?? "";
+            string name = id.Substring(adapter.Length + Separator.Length);
+            int end = name.LastIndexOf('\\');
+            return (end > 0 ? name.Substring(0, end) : name) + " (" + adapter + ")";
+        }
+    }
+
+    /// <summary>What Windows says about an endpoint ID. Away = known but unplugged or disabled; Gone = replaced, removed or never seen.</summary>
+    public enum EndpointState { Unknown, Active, Away, Gone }
+
+    /// <summary>
+    /// Finds the saved output among the ones present now. Nothing identifies an output for good: the name changes with a
+    /// rename, the endpoint ID when a driver re-creates it. So: endpoint ID first, then the exact friendly ID, and if Windows
+    /// says the saved endpoint is gone, the only output left on the same adapter - as a substitute that never replaces the
+    /// saved choice, because a switched-off monitor looks the same as a re-created output. An output that is merely unplugged
+    /// or disabled is waited for, and several candidates are never guessed between.
+    /// </summary>
+    public static class DeviceFinder
+    {
+        public class Result { public AudioDevice Device; public bool Substitute; public string Note; }
+
+        static bool Eq(string a, string b) { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
+
+        public static Result Find(List<AudioDevice> present, string itemId, string friendlyId, string substituteId, Func<string, EndpointState> stateOf)
+        {
+            if (present.Count == 0) return new Result { Note = "no outputs reported" };
+            bool haveId = !string.IsNullOrEmpty(itemId);
+            var state = EndpointState.Unknown;
+            if (haveId)
+            {
+                var same = present.FirstOrDefault(d => Eq(d.ItemId, itemId));
+                if (same != null) return new Result { Device = same, Note = "by endpoint ID" };
+                state = stateOf(itemId);
+                if (state == EndpointState.Away) return new Result { Note = "it is unplugged or disabled" };
+                if (state == EndpointState.Active) return new Result { Note = "Windows knows it but SoundVolumeView does not list it" };
+            }
+            var named = present.Where(d => Eq(d.Id, friendlyId)).ToList();
+            if (named.Count > 1) named = named.Where(d => d.IsDefault).ToList();
+            if (named.Count == 1) return new Result { Device = named[0], Note = "by name" };
+            if (present.Any(d => Eq(d.Id, friendlyId))) return new Result { Note = "several outputs have its name" };
+            if (state != EndpointState.Gone) return new Result { Note = "no output has its name" };
+
+            var stand = string.IsNullOrEmpty(substituteId) ? null : present.FirstOrDefault(d => Eq(d.ItemId, substituteId));
+            if (stand != null) return new Result { Device = stand, Substitute = true, Note = "chosen earlier" };
+            string adapter = AudioDevice.AdapterOf(friendlyId);
+            var siblings = adapter.Length == 0 ? new List<AudioDevice>() : present.Where(d => Eq(d.Adapter, adapter)).ToList();
+            if (siblings.Count == 1) return new Result { Device = siblings[0], Substitute = true, Note = "the only output on " + adapter };
+            return new Result { Note = siblings.Count == 0 ? "it no longer exists" : "it no longer exists and " + adapter + " has several outputs" };
+        }
+    }
+
+    /// <summary>
+    /// Windows Core Audio, used for the two things SoundVolumeView cannot tell: why an endpoint is missing, and when outputs
+    /// appear, disappear or are renamed. Windows calls the sink on its own threads; it only sets a flag that the poll timer
+    /// picks up, so watching costs nothing while nothing changes.
+    /// </summary>
+    public static class Endpoints
+    {
+        [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class DeviceEnumerator { }
+
+        [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IMMDeviceEnumerator
+        {
+            [PreserveSig] int EnumAudioEndpoints(int flow, int stateMask, out IntPtr devices);
+            [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IntPtr device);
+            [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+            [PreserveSig] int RegisterEndpointNotificationCallback(IMMNotificationClient client);
+            [PreserveSig] int UnregisterEndpointNotificationCallback(IMMNotificationClient client);
+        }
+
+        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IMMDevice
+        {
+            [PreserveSig] int Activate(ref Guid iid, int context, IntPtr parameters, out IntPtr instance);
+            [PreserveSig] int OpenPropertyStore(int access, out IntPtr store);
+            [PreserveSig] int GetId(out IntPtr id);
+            [PreserveSig] int GetState(out int state);
+        }
+
+        [StructLayout(LayoutKind.Sequential)] struct PropertyKey { public Guid Set; public int Id; }
+
+        [ComImport, Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IMMNotificationClient
+        {
+            [PreserveSig] int OnDeviceStateChanged([MarshalAs(UnmanagedType.LPWStr)] string id, int state);
+            [PreserveSig] int OnDeviceAdded([MarshalAs(UnmanagedType.LPWStr)] string id);
+            [PreserveSig] int OnDeviceRemoved([MarshalAs(UnmanagedType.LPWStr)] string id);
+            [PreserveSig] int OnDefaultDeviceChanged(int flow, int role, [MarshalAs(UnmanagedType.LPWStr)] string id);
+            [PreserveSig] int OnPropertyValueChanged([MarshalAs(UnmanagedType.LPWStr)] string id, PropertyKey key);
+        }
+
+        class Sink : IMMNotificationClient
+        {
+            // PKEY_Device_DeviceDesc / _FriendlyName and PKEY_DeviceInterface_FriendlyName; every other property (volume
+            // effects, the spatial format itself) changes often and does not matter here
+            static readonly Guid device = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), adapter = new Guid("026E516E-B814-414B-83CD-856D6FEF4822");
+            static int Mark(string id) { if (id == null || !id.StartsWith("{0.0.1.")) { changedAt = Environment.TickCount; changed = true; } return 0; }   // {0.0.1. = recording device
+            public int OnDeviceStateChanged(string id, int state) { return Mark(id); }
+            public int OnDeviceAdded(string id) { return Mark(id); }
+            public int OnDeviceRemoved(string id) { return Mark(id); }
+            public int OnDefaultDeviceChanged(int flow, int role, string id) { return 0; }
+            public int OnPropertyValueChanged(string id, PropertyKey key) { return key.Set == device && (key.Id == 2 || key.Id == 14) || key.Set == adapter && key.Id == 2 ? Mark(id) : 0; }
+        }
+
+        static IMMDeviceEnumerator enumerator; static Sink sink;
+        static volatile bool changed; static volatile int changedAt;
+
+        public static bool Watching { get { return sink != null; } }
+
+        public static void Watch()
+        {
+            try
+            {
+                var e = (IMMDeviceEnumerator)new DeviceEnumerator(); var k = new Sink();
+                int hr = e.RegisterEndpointNotificationCallback(k);
+                if (hr == 0) { enumerator = e; sink = k; }
+                else Log.Write("device notifications unavailable: 0x" + hr.ToString("X8"));
+            }
+            catch (Exception ex) { Log.Write("device notifications unavailable: " + ex.Message); }
+        }
+
+        public static void Unwatch()
+        {
+            if (sink == null) return;
+            try { enumerator.UnregisterEndpointNotificationCallback(sink); } catch { }
+            sink = null; enumerator = null;
+        }
+
+        /// <summary>True once per burst of changes, after it has been quiet for quietMs (one plug-in raises several events).</summary>
+        public static bool TakeChange(int quietMs)
+        {
+            if (!changed || unchecked(Environment.TickCount - changedAt) < quietMs) return false;
+            changed = false; return true;
+        }
+
+        public static EndpointState StateOf(string itemId)
+        {
+            try
+            {
+                IMMDevice d; int state;
+                int hr = ((IMMDeviceEnumerator)new DeviceEnumerator()).GetDevice(itemId, out d);
+                if (hr == unchecked((int)0x80070490)) return EndpointState.Gone;   // ERROR_NOT_FOUND
+                if (hr != 0 || d == null || d.GetState(out state) != 0) return EndpointState.Unknown;
+                return state == 1 ? EndpointState.Active : state == 4 ? EndpointState.Gone : EndpointState.Away;   // 4 = not present, 2 = disabled, 8 = unplugged
+            }
+            catch (Exception ex) { Log.Write("endpoint state: " + ex.Message); return EndpointState.Unknown; }
+        }
     }
 
     /// <summary>
@@ -292,10 +466,10 @@ namespace SpatialSwitch
 
         /// <summary>Asks SoundVolumeView to set the format. Note: it returns 0 even for a format that is not installed
         /// (nothing changes then), so callers must read the device back — see MainForm.Apply.</summary>
-        public static bool SetSpatial(string deviceId, string format)
+        public static bool SetSpatial(AudioDevice device, string format)
         {
-            int rc = Run("/SetSpatial \"" + deviceId + "\" \"" + (format ?? "").Replace("\"", "") + "\"");
-            Log.Write("SetSpatial [" + deviceId + "] -> " + Formats.Label(format) + "  rc=" + rc);
+            int rc = Run("/SetSpatial \"" + device.Address + "\" \"" + (format ?? "").Replace("\"", "") + "\"");
+            Log.Write("SetSpatial [" + device.Id + "] -> " + Formats.Label(format) + "  rc=" + rc);
             return rc == 0;
         }
 
@@ -345,24 +519,23 @@ namespace SpatialSwitch
 
         static string Get(Dictionary<string, string> d, string key) { string v; return d.TryGetValue(key, out v) ? v : ""; }
 
+        /// <summary>The outputs usable right now (SoundVolumeView can also list unplugged and disabled ones, depending on its settings).</summary>
         public static List<AudioDevice> RenderDevices()
         {
             var list = new List<AudioDevice>();
             foreach (var r in Export())
             {
                 if (Get(r, "Type") != "Device" || Get(r, "Direction") != "Render") continue;
-                list.Add(new AudioDevice { Id = Get(r, "Command-Line Friendly ID"), Name = Get(r, "Name"), Adapter = Get(r, "Device Name"), IsDefault = Get(r, "Default").IndexOf("Render", StringComparison.OrdinalIgnoreCase) >= 0 });
+                string state = Get(r, "Device State");
+                if (state.Length > 0 && !string.Equals(state, "Active", StringComparison.OrdinalIgnoreCase)) continue;
+                list.Add(new AudioDevice
+                {
+                    Id = Get(r, "Command-Line Friendly ID"), ItemId = Get(r, "Item ID"), Name = Get(r, "Name"), Adapter = Get(r, "Device Name"),
+                    IsDefault = Get(r, "Default").IndexOf("Render", StringComparison.OrdinalIgnoreCase) >= 0, SpatialGuid = Get(r, "Spatial Guid")
+                });
             }
+            foreach (var d in list) d.Address = list.Count(o => string.Equals(o.Id, d.Id, StringComparison.OrdinalIgnoreCase)) > 1 ? d.Target : d.Id;
             return list;
-        }
-
-        /// <summary>Current spatial format GUID of a device ("" = off, null = device not found).</summary>
-        public static string SpatialGuid(string deviceId)
-        {
-            foreach (var r in Export())
-                if (string.Equals(Get(r, "Command-Line Friendly ID"), deviceId, StringComparison.OrdinalIgnoreCase))
-                    return Get(r, "Spatial Guid");
-            return null;
         }
     }
 
@@ -593,6 +766,15 @@ namespace SpatialSwitch
         bool reallyExit, populating;
         string current;           // what the device reports: format name or GUID, "" = Off; null = not known / device not found
         bool deviceQueried;       // current has been read at least once
+        AudioDevice device;       // the output in use as of the last query, null = not found
+        bool substitute;          // device stands in for the saved output, which no longer exists
+        string deviceNote = "";   // last logged reason for a missing output or a substitute, so it is logged once
+        bool lastApplyMissing;    // the last switch failed because the output was missing
+        string lastBefore = "";   // format GUID the output had before the last switch
+        bool startChecksDone;     // first-start adoption and self-heal have run (they need the output)
+        AudioDevice held; string heldBefore;   // output the override was applied to, and the format it had before
+        string owed;              // format an automatic switch could not apply because the output was missing; null = none
+        int lastLook;             // TickCount of the last look for a missing output (only without notifications)
         List<string> running = new List<string>();   // watched entries running right now
         List<string> installedFormats;
         Icon trayIcon; IntPtr trayIconHandle; string trayIconKey;
@@ -748,6 +930,7 @@ namespace SpatialSwitch
 
             timer = new System.Windows.Forms.Timer { Interval = Math.Max(500, s.PollMs) };
             timer.Tick += (o, e) => Poll();
+            Endpoints.Watch();
 
             var showEvt = new EventWaitHandle(false, EventResetMode.AutoReset, "SpatialSwitch_Show");
             ThreadPool.RegisterWaitForSingleObject(showEvt, (st, to) => { try { BeginInvoke(new Action(ShowWindow)); } catch { } }, null, -1, false);
@@ -787,13 +970,14 @@ namespace SpatialSwitch
                     }
                     TrimMemory(); return;
                 }
-                timer.Stop();
+                timer.Stop(); Endpoints.Unwatch();
                 if (overrideActive && s.RestoreOnExit && Svv.Available)
                 {
                     if (e.CloseReason == CloseReason.WindowsShutDown)
                     {
                         // Windows waits only a few seconds per app at sign-out: switch once, skip the read-back verification
-                        Svv.SetSpatial(s.DeviceId, s.RestoreFormat); overrideActive = false;
+                        if (device != null) Svv.SetSpatial(device, s.RestoreFormat);
+                        overrideActive = false;
                         Log.Write("session end: sent restore format " + Formats.Label(s.RestoreFormat));
                     }
                     else { Apply(s.RestoreFormat); Log.Write("exit: applied restore format " + Formats.Label(s.RestoreFormat)); }
@@ -859,30 +1043,35 @@ namespace SpatialSwitch
                 else Log.Write("SoundVolumeView " + (v == null ? "(version unknown)" : v.ToString()));
             }
             // configured device not reported yet (audio service still coming up)? retry for up to a minute
-            if (!string.IsNullOrEmpty(s.DeviceId) && Svv.SpatialGuid(s.DeviceId) == null && startupRetries++ < 30)
+            if (!string.IsNullOrEmpty(s.DeviceId) && device == null && startupRetries++ < 30)
             {
                 Log.Write("device '" + s.DeviceId + "' not reported yet - retrying in 2 s"); Later(2000, InitAfterStartup); return;
             }
-            // first start: adopt whatever format is currently in use (Off included) as the restore format
-            if (s.RestoreFormatUnset && !string.IsNullOrEmpty(s.DeviceId))
-            {
-                var cur = CurrentFormat();
-                if (cur != null) { s.RestoreFormat = cur; s.RestoreFormatUnset = false; cboRestore.Text = Formats.Label(cur); s.Save(); Log.Write("adopted current format as restore format: " + Formats.Label(cur)); }
-            }
             RefreshStatus(true);
+            StartChecks();
+            Poll();
+            timer.Start();
+        }
+
+        /// <summary>First-start adoption and self-heal. Runs once, as soon as the output is there.</summary>
+        void StartChecks()
+        {
+            if (startChecksDone || device == null || current == null) return;
+            startChecksDone = true;
+            // first start: adopt whatever format is currently in use (Off included) as the restore format
+            if (s.RestoreFormatUnset)
+            {
+                s.RestoreFormat = current; s.RestoreFormatUnset = false; cboRestore.Text = Formats.Label(current); s.Save();
+                Log.Write("adopted current format as restore format: " + Formats.Label(current));
+            }
             // self-heal: if we were not running when the last watched program exited (crash, kill, power loss), the device
             // is still on the "active" format - put the restore format back before regular polling starts. Only from the
             // active format: any other format was chosen by hand while we were not running and is left alone.
-            if (s.WatchingEnabled && !string.IsNullOrEmpty(s.DeviceId) && !s.RestoreFormatUnset && !Formats.Same(s.ActiveFormat, s.RestoreFormat) && !AnyWatchedRunning())
+            if (s.WatchingEnabled && !Formats.Same(s.ActiveFormat, s.RestoreFormat) && !AnyWatchedRunning() && Formats.Same(current, s.ActiveFormat))
             {
-                if (current != null && Formats.Same(current, s.ActiveFormat))
-                {
-                    Log.Write("start: no watched program runs but the device is still on the active format " + Formats.Label(current) + " -> applying restore format " + Formats.Label(s.RestoreFormat));
-                    Apply(s.RestoreFormat); UpdateState();
-                }
+                Log.Write("start: no watched program runs but the device is still on the active format " + Formats.Label(current) + " -> applying restore format " + Formats.Label(s.RestoreFormat));
+                Apply(s.RestoreFormat); UpdateState();
             }
-            Poll();
-            timer.Start();
         }
 
         [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr h, IntPtr min, IntPtr max);
@@ -919,13 +1108,44 @@ namespace SpatialSwitch
             PopulateDevices(); PopulateFormats(); RefreshStatus(true);
         }
 
+        /// <summary>Finds the saved output in a fresh device list (see DeviceFinder), sets device/current/substitute, and saves
+        /// its new name or endpoint ID if one of them changed.</summary>
+        AudioDevice Locate(List<AudioDevice> present)
+        {
+            var m = DeviceFinder.Find(present, s.DeviceItemId, s.DeviceId, s.DeviceSubstituteId, Endpoints.StateOf);
+            string note = "";
+            if (m.Device == null) note = "output '" + s.DeviceId + "' not found: " + m.Note;
+            else if (m.Substitute)
+            {
+                note = "output '" + s.DeviceId + "' no longer exists -> using '" + m.Device.Id + "' instead (" + m.Note + ")";
+                if (s.DeviceSubstituteId != m.Device.ItemId) { s.DeviceSubstituteId = m.Device.ItemId; s.Save(); }
+            }
+            else
+            {
+                if (deviceNote.Length > 0) Log.Write("output '" + m.Device.Id + "' is available");
+                bool newId = m.Device.ItemId.Length > 0 && !string.Equals(m.Device.ItemId, s.DeviceItemId, StringComparison.OrdinalIgnoreCase);
+                bool newName = m.Device.Id.Length > 0 && m.Device.Id != s.DeviceId;
+                if (newName) Log.Write("output '" + s.DeviceId + "' is now called '" + m.Device.Id + "'");
+                if (newId) Log.Write("output '" + m.Device.Id + "' " + (s.DeviceItemId.Length == 0 ? "has" : "was re-created, now has") + " endpoint ID " + m.Device.ItemId);
+                if (newId || newName || s.DeviceSubstituteId.Length > 0)
+                {
+                    if (newId) s.DeviceItemId = m.Device.ItemId;
+                    if (newName) s.DeviceId = m.Device.Id;
+                    s.DeviceSubstituteId = ""; s.Save();
+                }
+            }
+            if (note != deviceNote) { if (note.Length > 0) Log.Write(note); deviceNote = note; }
+            device = m.Device; substitute = m.Substitute;
+            deviceQueried = true;
+            current = device == null ? null : Formats.FromGuid(device.SpatialGuid);
+            return device;
+        }
+
         /// <summary>Format currently set on the configured device, as a name or GUID; null if unavailable.</summary>
         string CurrentFormat()
         {
             if (!Svv.Available || string.IsNullOrEmpty(s.DeviceId)) return null;
-            var guid = Svv.SpatialGuid(s.DeviceId);
-            deviceQueried = true;
-            current = guid == null ? null : Formats.FromGuid(guid);
+            Locate(Svv.RenderDevices());
             return current;
         }
 
@@ -934,9 +1154,19 @@ namespace SpatialSwitch
         bool Apply(string format)
         {
             if (!Svv.Available || string.IsNullOrEmpty(s.DeviceId)) return false;
-            string before = Svv.SpatialGuid(s.DeviceId);
-            bool sent = Svv.SetSpatial(s.DeviceId, format);
-            string after = Svv.SpatialGuid(s.DeviceId);
+            owed = null;
+            var target = Locate(Svv.RenderDevices());
+            if (target == null)
+            {
+                lastApplyFailed = lastApplyMissing = true; lastRequested = format ?? "";
+                Log.Write("WARNING: '" + Formats.Label(format) + "' not applied - output device not found");
+                return false;
+            }
+            string before = target.SpatialGuid;
+            lastBefore = before; lastApplyMissing = false;
+            bool sent = Svv.SetSpatial(target, format);
+            device = Svv.RenderDevices().FirstOrDefault(d => d.Target == target.Target);
+            string after = device == null ? null : device.SpatialGuid;
             bool ok, changed = after != null && after != before;
             if (!sent || after == null) ok = false;
             else if (string.IsNullOrEmpty(format)) ok = after == "";
@@ -1003,26 +1233,51 @@ namespace SpatialSwitch
             if ((e.State & DrawItemState.Focus) != 0 && focused) e.DrawFocusRectangle();
         }
 
-        void PopulateDevices()
+        void PopulateDevices() { PopulateDevices(Svv.Available ? Svv.RenderDevices() : new List<AudioDevice>()); }
+
+        void PopulateDevices(List<AudioDevice> present)
         {
+            if (Svv.Available && string.IsNullOrEmpty(s.DeviceId))
+            {
+                var first = present.FirstOrDefault(d => d.IsDefault) ?? present.FirstOrDefault();
+                if (first != null) { s.DeviceId = first.Id; s.DeviceItemId = first.ItemId; s.Save(); }
+            }
+            if (Svv.Available && !string.IsNullOrEmpty(s.DeviceId)) Locate(present);
             populating = true;
             try
             {
                 cboDevice.Items.Clear();
-                if (!Svv.Available) return;
-                AudioDevice sel = null;
-                foreach (var d in Svv.RenderDevices())
-                {
-                    cboDevice.Items.Add(d);
-                    if (!string.IsNullOrEmpty(s.DeviceId) && string.Equals(d.Id, s.DeviceId, StringComparison.OrdinalIgnoreCase)) sel = d;
-                    else if (string.IsNullOrEmpty(s.DeviceId) && d.IsDefault) sel = d;
-                }
-                if (sel != null) cboDevice.SelectedItem = sel;
-                else if (string.IsNullOrEmpty(s.DeviceId) && cboDevice.Items.Count > 0) cboDevice.SelectedIndex = 0;
-                var chosen = cboDevice.SelectedItem as AudioDevice;
-                if (chosen != null && string.IsNullOrEmpty(s.DeviceId)) { s.DeviceId = chosen.Id; s.Save(); }
+                foreach (var d in present) cboDevice.Items.Add(d);
+                cboDevice.SelectedItem = device;
             }
             finally { populating = false; }
+        }
+
+        /// <summary>Outputs appeared, disappeared or were renamed: find ours again and catch up on a switch that was missed.</summary>
+        void DevicesChanged()
+        {
+            var present = Svv.RenderDevices();
+            if (Visible && !cboDevice.DroppedDown) PopulateDevices(present); else Locate(present);
+            if (device != null)
+            {
+                StartChecks();
+                if (owed != null && s.WatchingEnabled)
+                {
+                    string format = owed;
+                    Log.Write("output is back -> applying " + Formats.Label(format));
+                    Apply(format);
+                    if (overrideActive) Hold();
+                }
+                else if (overrideActive && s.WatchingEnabled && held != null && held.Target != device.Target)
+                {
+                    Log.Write("output changed during override: '" + held.Id + "' -> '" + device.Id + "'");
+                    var old = present.FirstOrDefault(d => d.Target == held.Target);
+                    if (old != null) Svv.SetSpatial(old, heldBefore);
+                    Apply(s.ActiveFormat); Hold();
+                }
+                else if (lastApplyMissing) lastApplyFailed = false;
+            }
+            UpdateState();
         }
 
         /// <summary>Fills both format lists with Off + the formats installed on this machine (keeps the typed text).</summary>
@@ -1069,18 +1324,18 @@ namespace SpatialSwitch
         {
             if (populating) return;
             var d = cboDevice.SelectedItem as AudioDevice;
-            if (d == null || string.Equals(d.Id, s.DeviceId, StringComparison.OrdinalIgnoreCase)) return;
-            string oldDevice = s.DeviceId;
-            s.DeviceId = d.Id; s.Save();
+            if (d == null || (d.Id == s.DeviceId && d.ItemId == s.DeviceItemId)) return;
+            var old = device;
+            s.DeviceId = d.Id; s.DeviceItemId = d.ItemId; s.DeviceSubstituteId = ""; s.Save();
             Log.Write("device set: " + d.Id);
+            lastApplyFailed = false; owed = null;
             // device changed while a watched program runs: hand the override over instead of stranding the old device on it
-            if (overrideActive && Svv.Available && !string.IsNullOrEmpty(oldDevice))
+            if (overrideActive && Svv.Available && (old == null || old.Target != d.Target))
             {
-                Log.Write("device changed during override -> restoring '" + oldDevice + "', applying active format to '" + s.DeviceId + "'");
-                Svv.SetSpatial(oldDevice, s.RestoreFormat);
-                Apply(s.ActiveFormat);
+                Log.Write("device changed during override -> restoring '" + (old == null ? "(none)" : old.Id) + "', applying active format to '" + d.Id + "'");
+                if (old != null) Svv.SetSpatial(old, s.RestoreFormat);
+                Apply(s.ActiveFormat); Hold();
             }
-            lastApplyFailed = false;
             RefreshStatus(true);
         }
 
@@ -1140,22 +1395,38 @@ namespace SpatialSwitch
         {
             var now = RunningWatched();
             if (!now.SequenceEqual(running)) { running = now; lstApps.Invalidate(); UpdateState(); }
-            if (!s.WatchingEnabled || !Svv.Available || string.IsNullOrEmpty(s.DeviceId)) return;
+            if (!Svv.Available || string.IsNullOrEmpty(s.DeviceId)) return;
+            bool look = Endpoints.TakeChange(1500);
+            // without notifications, look for a missing output once a minute instead
+            if (!look && !Endpoints.Watching && device == null && unchecked(Environment.TickCount - lastLook) > 60000) { look = true; lastLook = Environment.TickCount; }
+            if (look) DevicesChanged();
+            if (!s.WatchingEnabled) return;
             bool any = running.Count > 0;
             if (any && !overrideActive)
             {
                 Log.Write("watched program detected (" + string.Join(", ", running) + ") -> applying active format " + Formats.Label(s.ActiveFormat));
+                held = null;
                 Apply(s.ActiveFormat);
+                if (device == null) owed = s.ActiveFormat;
                 overrideActive = true;      // edge-triggered: one attempt per transition, never a retry storm
+                Hold();
                 UpdateState();
             }
             else if (!any && overrideActive)
             {
                 Log.Write("watched programs gone -> applying restore format " + Formats.Label(s.RestoreFormat));
                 Apply(s.RestoreFormat);
-                overrideActive = false;
+                if (device == null && held != null) owed = s.RestoreFormat;
+                overrideActive = false; held = null;
                 UpdateState();
             }
+        }
+
+        /// <summary>Remembers which output the override is on (the first one counts for the format it had before).</summary>
+        void Hold()
+        {
+            if (device == null || (held != null && held.Target == device.Target)) return;
+            held = device; heldBefore = lastBefore;
         }
 
         void RefreshStatus(bool queryDevice)
@@ -1168,9 +1439,8 @@ namespace SpatialSwitch
 
         string DeviceLabel()
         {
-            foreach (AudioDevice d in cboDevice.Items)
-                if (string.Equals(d.Id, s.DeviceId, StringComparison.OrdinalIgnoreCase)) return d.Name + " (" + d.Adapter + ")";
-            return s.DeviceId ?? "";
+            if (device == null) return AudioDevice.LabelOf(s.DeviceId);
+            return device.Label + (substitute ? ", in place of " + AudioDevice.LabelOf(s.DeviceId) : "");
         }
 
         /// <summary>Recomputes the state band, the tray tooltip and the tray dot from what we know right now.</summary>
