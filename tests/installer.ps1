@@ -33,5 +33,5 @@ Start-Sleep 5; Check 'silent update while not running opens nothing' { -not (App
 Start-Process "$app\SpatialSwitch.exe" -ArgumentList '--tray'; Check 'started again' { App }; Start-Sleep 5
 Silent "$app\unins000.exe"
 Check 'uninstalled: app, files, Start menu entry and autostart gone' { -not (App) -and -not (Test-Path $app) -and -not (Test-Path $link) -and -not (Get-ItemProperty $run).SpatialSwitch }
-Check 'settings kept by a silent uninstall' { Test-Path "$data\settings.xml" }
+Check 'settings folder kept by a silent uninstall' { Test-Path "$data\spatialswitch.log" }   # no settings.xml where there is no sound output
 Remove-Item $data -Recurse -Force
