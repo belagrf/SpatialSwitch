@@ -282,7 +282,7 @@ namespace SpatialSwitch
             // PKEY_Device_DeviceDesc / _FriendlyName and PKEY_DeviceInterface_FriendlyName; every other property (volume
             // effects, the spatial format itself) changes often and does not matter here
             static readonly Guid device = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), adapter = new Guid("026E516E-B814-414B-83CD-856D6FEF4822");
-            static int Mark(string id) { if (id == null || !id.StartsWith("{0.0.1.")) { changedAt = Environment.TickCount; changed = true; } return 0; }   // {0.0.1. = recording device
+            static int Mark(string id) { if (id == null || !id.StartsWith("{0.0.1.", StringComparison.Ordinal)) { changedAt = Environment.TickCount; changed = true; } return 0; }   // {0.0.1. = recording device
             public int OnDeviceStateChanged(string id, int state) { return Mark(id); }
             public int OnDeviceAdded(string id) { return Mark(id); }
             public int OnDeviceRemoved(string id) { return Mark(id); }
@@ -317,12 +317,32 @@ namespace SpatialSwitch
         /// <summary>True once per burst of changes, after it has been quiet for quietMs (one plug-in raises several events).</summary>
         public static bool TakeChange(int quietMs)
         {
-            if (!changed || unchecked(Environment.TickCount - changedAt) < quietMs) return false;
-            changed = false; return true;
+#if TEST
+            if (TestHook("changed.flag", true) != null) return true;
+#endif
+            int at = changedAt;
+            if (!changed || unchecked(Environment.TickCount - at) < quietMs) return false;
+            changed = false;
+            if (changedAt != at) changed = true;   // another event came in meanwhile: look again once that one has settled
+            return true;
         }
+
+#if TEST
+        /// <summary>tests\run.ps1 scripts device changes and endpoint states through files next to the test executable.</summary>
+        static string TestHook(string file, bool consume)
+        {
+            string p = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, file);
+            if (!File.Exists(p)) return null;
+            string text = File.ReadAllText(p); if (consume) File.Delete(p);
+            return text;
+        }
+#endif
 
         public static EndpointState StateOf(string itemId)
         {
+#if TEST
+            return (TestHook("away.txt", false) ?? "").Contains(itemId) ? EndpointState.Away : EndpointState.Gone;
+#else
             try
             {
                 IMMDevice d; int state;
@@ -332,6 +352,7 @@ namespace SpatialSwitch
                 return state == 1 ? EndpointState.Active : state == 4 ? EndpointState.Gone : EndpointState.Away;   // 4 = not present, 2 = disabled, 8 = unplugged
             }
             catch (Exception ex) { Log.Write("endpoint state: " + ex.Message); return EndpointState.Unknown; }
+#endif
         }
     }
 
@@ -353,7 +374,9 @@ namespace SpatialSwitch
             { "{B53D940C-B846-4831-9F76-D102B9B725A0}", WindowsSonic },
         };
 
-        public static void Learn(string guid, string name) { if (!string.IsNullOrEmpty(guid) && !string.IsNullOrEmpty(name)) guidNames[guid] = name; }
+        /// <summary>Remembers the name of a GUID that has none yet; a known name is never replaced.</summary>
+        public static void Learn(string guid, string name) { if (!string.IsNullOrEmpty(guid) && !string.IsNullOrEmpty(name) && !guidNames.ContainsKey(guid)) guidNames[guid] = name; }
+        public static bool IsKnownGuid(string guid) { return guidNames.ContainsKey(guid ?? ""); }
 
         /// <summary>Turns a GUID reported by the system into a name if known; unknown GUIDs are kept verbatim (SoundVolumeView accepts GUIDs).</summary>
         public static string FromGuid(string guid)
@@ -373,8 +396,10 @@ namespace SpatialSwitch
         /// <summary>
         /// Formats installed on this machine: Windows Sonic plus every PCM-input audio encoder that installed packages
         /// register — the same set the Settings app offers (a format may still not apply to a given device type;
-        /// the switch is verified by reading the device back, see MainForm.Apply).
+        /// the switch is verified by reading the device back, see MainForm.Apply). Reading every manifest takes about 250 ms;
+        /// a package's full name includes its version, so each one is read only once.
         /// </summary>
+        static readonly Dictionary<string, List<string>> encodersByPackage = new Dictionary<string, List<string>>();
         public static List<string> Installed()
         {
             var list = new List<string> { WindowsSonic };
@@ -387,15 +412,18 @@ namespace SpatialSwitch
                         {
                             try
                             {
-                                using (var k = root.OpenSubKey(sub))
+                                List<string> names;
+                                if (!encodersByPackage.TryGetValue(sub, out names))
                                 {
-                                    var folder = k == null ? null : k.GetValue("PackageRootFolder") as string;
+                                    string folder;
+                                    using (var k = root.OpenSubKey(sub)) folder = k == null ? null : k.GetValue("PackageRootFolder") as string;
                                     if (string.IsNullOrEmpty(folder)) continue;
                                     var manifest = Path.Combine(folder, "AppxManifest.xml");
                                     if (!File.Exists(manifest)) continue;
-                                    foreach (var n in SpatialEncodersIn(manifest))
-                                        if (!list.Contains(n, StringComparer.OrdinalIgnoreCase)) list.Add(n);
+                                    encodersByPackage[sub] = names = SpatialEncodersIn(manifest);
                                 }
+                                foreach (var n in names)
+                                    if (!list.Contains(n, StringComparer.OrdinalIgnoreCase)) list.Add(n);
                             }
                             catch { }
                         }
@@ -405,7 +433,7 @@ namespace SpatialSwitch
             return list;
         }
 
-        static IEnumerable<string> SpatialEncodersIn(string manifestPath)
+        static List<string> SpatialEncodersIn(string manifestPath)
         {
             var found = new List<string>();
             string text;
@@ -426,6 +454,37 @@ namespace SpatialSwitch
             }
             catch (Exception ex) { Log.Write("manifest parse (" + manifestPath + "): " + ex.Message); }
             return found;
+        }
+    }
+
+    /// <summary>
+    /// Names of the running processes. Reading them takes about 3 ms, asking only for the process IDs 0.06 ms, so the names are
+    /// read again only when the IDs changed (and every 10 s, in case an ID was reused between two looks).
+    /// </summary>
+    public static class ProcessList
+    {
+        [DllImport("kernel32.dll", EntryPoint = "K32EnumProcesses")] static extern bool EnumProcesses([Out] int[] ids, int size, out int used);
+
+        static int[] ids = new int[1024], lastIds = new int[0];
+        static int lastCount = -1, lastRead;
+        static HashSet<string> names;
+
+        public static HashSet<string> Names()
+        {
+            int used;
+            bool ok = EnumProcesses(ids, ids.Length * 4, out used);
+            while (ok && used == ids.Length * 4) { ids = new int[ids.Length * 2]; ok = EnumProcesses(ids, ids.Length * 4, out used); }
+            int count = ok ? used / 4 : -1;
+            bool same = ok && names != null && count == lastCount && unchecked(Environment.TickCount - lastRead) < 10000;
+            for (int i = 0; same && i < count; i++) same = ids[i] == lastIds[i];
+            if (same) return names;
+
+            var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in Process.GetProcesses()) { try { found.Add(p.ProcessName); } catch { } finally { p.Dispose(); } }
+            if (lastIds.Length < ids.Length) lastIds = new int[ids.Length];
+            if (ok) Array.Copy(ids, lastIds, count);
+            lastCount = count; lastRead = Environment.TickCount; names = found;
+            return names;
         }
     }
 
@@ -548,10 +607,14 @@ namespace SpatialSwitch
         public static float Scale = 1f;
         public static int S(int px) { return (int)Math.Round(px * Scale); }
 
-        public static readonly Color Ink = Color.FromArgb(0x1F, 0x1F, 0x1F);
-        public static readonly Color Muted = Color.FromArgb(0x5B, 0x5B, 0x63);
-        public static readonly Color Hairline = Color.FromArgb(0xE2, 0xE2, 0xE7);
-        public static readonly Color Running = Color.FromArgb(0x8F, 0x55, 0x00);
+        /// <summary>A Windows contrast theme is on: use its colours instead of ours.</summary>
+        public static readonly bool Contrast = SystemInformation.HighContrast;
+        public static readonly Color Paper = Contrast ? SystemColors.Window : Color.White;
+        public static readonly Color Ink = Contrast ? SystemColors.WindowText : Color.FromArgb(0x1F, 0x1F, 0x1F);
+        public static readonly Color Muted = Contrast ? SystemColors.WindowText : Color.FromArgb(0x5B, 0x5B, 0x63);
+        public static readonly Color Hairline = Contrast ? SystemColors.WindowText : Color.FromArgb(0xE2, 0xE2, 0xE7);
+        public static readonly Color Running = Contrast ? SystemColors.WindowText : Color.FromArgb(0x8F, 0x55, 0x00);
+        public static readonly Color Link = Contrast ? SystemColors.HotTrack : Color.FromArgb(0x1F, 0x4F, 0xC4);
 
         public static Font Body, Strong, Title;
 
@@ -591,6 +654,7 @@ namespace SpatialSwitch
 
         public static Color Tint(Mood m)
         {
+            if (Ui.Contrast) return Ui.Paper;
             switch (m)
             {
                 case Mood.Spatial: return Color.FromArgb(0xE8, 0xEE, 0xFD);
@@ -685,7 +749,7 @@ namespace SpatialSwitch
 
         public PickRunningForm()
         {
-            Text = "Add a running program"; Font = Ui.Body; ForeColor = Ui.Ink; BackColor = Color.White;
+            Text = "Add a running program"; Font = Ui.Body; ForeColor = Ui.Ink; BackColor = Ui.Paper;
             AutoScaleMode = AutoScaleMode.None; StartPosition = FormStartPosition.CenterParent; FormBorderStyle = FormBorderStyle.Sizable;
             MinimizeBox = false; MaximizeBox = false; ShowInTaskbar = false; ShowIcon = false;
             ClientSize = new Size(Ui.S(480), Ui.S(440));
@@ -774,7 +838,10 @@ namespace SpatialSwitch
         bool startChecksDone;     // first-start adoption and self-heal have run (they need the output)
         AudioDevice held; string heldBefore;   // output the override was applied to, and the format it had before
         string owed;              // format an automatic switch could not apply because the output was missing; null = none
-        int lastLook;             // TickCount of the last look for a missing output (only without notifications)
+        bool listEmpty;           // SoundVolumeView reported no outputs at all, i.e. the query itself failed
+        int lastLook, lookDelay = FirstLook;   // TickCount of the last look for the output, and when to look again unasked
+        const int FirstLook = 3000, MaxLook = 60000;
+        bool sessionEnding;       // Windows asked whether the session may end; it can still be cancelled
         List<string> running = new List<string>();   // watched entries running right now
         List<string> installedFormats;
         Icon trayIcon; IntPtr trayIconHandle; string trayIconKey;
@@ -791,7 +858,7 @@ namespace SpatialSwitch
 
             Ui.Init();
             SuspendLayout();
-            Text = "SpatialSwitch"; Font = Ui.Body; ForeColor = Ui.Ink; BackColor = Color.White;
+            Text = "SpatialSwitch"; Font = Ui.Body; ForeColor = Ui.Ink; BackColor = Ui.Paper;
             AutoScaleMode = AutoScaleMode.None; FormBorderStyle = FormBorderStyle.Sizable; MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen; KeyPreview = true;
             Icon = Ui.AppIcon(Size.Empty);
@@ -932,9 +999,9 @@ namespace SpatialSwitch
             timer.Tick += (o, e) => Poll();
             Endpoints.Watch();
 
-            var showEvt = new EventWaitHandle(false, EventResetMode.AutoReset, "SpatialSwitch_Show");
+            var showEvt = new EventWaitHandle(false, EventResetMode.AutoReset, Program.Name + "_Show");
             ThreadPool.RegisterWaitForSingleObject(showEvt, (st, to) => { try { BeginInvoke(new Action(ShowWindow)); } catch { } }, null, -1, false);
-            var quitEvt = new EventWaitHandle(false, EventResetMode.AutoReset, "SpatialSwitch_Quit");
+            var quitEvt = new EventWaitHandle(false, EventResetMode.AutoReset, Program.Name + "_Quit");
             ThreadPool.RegisterWaitForSingleObject(quitEvt, (st, to) => { try { BeginInvoke(new Action(Quit)); } catch { } }, null, -1, true);
 
             KeyDown += (o, e) =>
@@ -970,22 +1037,34 @@ namespace SpatialSwitch
                     }
                     TrimMemory(); return;
                 }
-                timer.Stop(); Endpoints.Unwatch();
-                if (overrideActive && s.RestoreOnExit && Svv.Available)
+                bool restore = overrideActive && s.RestoreOnExit && Svv.Available;
+                if (e.CloseReason == CloseReason.WindowsShutDown)
                 {
-                    if (e.CloseReason == CloseReason.WindowsShutDown)
-                    {
-                        // Windows waits only a few seconds per app at sign-out: switch once, skip the read-back verification
-                        if (device != null) Svv.SetSpatial(device, s.RestoreFormat);
-                        overrideActive = false;
-                        Log.Write("session end: sent restore format " + Formats.Label(s.RestoreFormat));
-                    }
-                    else { Apply(s.RestoreFormat); Log.Write("exit: applied restore format " + Formats.Label(s.RestoreFormat)); }
+                    // Windows is only asking: another program may still cancel, and then we carry on (see WndProc). It waits only a
+                    // few seconds per app and refuses new processes later on, so switch now, once, without reading back
+                    if (restore && device != null) { Svv.SetSpatial(device, s.RestoreFormat); Log.Write("session end: sent restore format " + Formats.Label(s.RestoreFormat)); }
+                    sessionEnding = true; overrideActive = false; held = null; owed = null;
+                    return;
                 }
+                timer.Stop();
+                if (restore) Log.Write("exit: restore format " + Formats.Label(s.RestoreFormat) + (Apply(s.RestoreFormat) ? " applied" : " NOT applied"));
+            };
+            FormClosed += (o, e) =>
+            {
+                timer.Stop(); Endpoints.Unwatch();
                 Log.Write("closing (" + e.CloseReason + ")");
                 tray.Visible = false;
                 if (trayIconHandle != IntPtr.Zero) DestroyIcon(trayIconHandle);
             };
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            const int WM_ENDSESSION = 0x16;
+            if (m.Msg != WM_ENDSESSION || m.WParam != IntPtr.Zero || !sessionEnding) return;
+            sessionEnding = false;   // the next poll applies the active format again if a watched program still runs
+            Log.Write("sign-out or shutdown was cancelled - carrying on");
         }
 
         static void AddRuleRow(TableLayoutPanel t, int row, string label, ComboBox combo, Control extra, int top)
@@ -999,7 +1078,7 @@ namespace SpatialSwitch
 
         static LinkLabel FooterLink(string text, string url)
         {
-            var l = new LinkLabel { Text = text, AutoSize = true, Anchor = AnchorStyles.Right, Margin = new Padding(Ui.S(16), 0, 0, 0), LinkBehavior = LinkBehavior.HoverUnderline, LinkColor = Color.FromArgb(0x1F, 0x4F, 0xC4), ActiveLinkColor = Color.FromArgb(0x16, 0x3A, 0x91) };
+            var l = new LinkLabel { Text = text, AutoSize = true, Anchor = AnchorStyles.Right, Margin = new Padding(Ui.S(16), 0, 0, 0), LinkBehavior = LinkBehavior.HoverUnderline, LinkColor = Ui.Link, ActiveLinkColor = Ui.Link };
             if (url != null) l.LinkClicked += (o, e) => { try { Process.Start(url); } catch (Exception ex) { Log.Write("open link: " + ex.Message); } };
             return l;
         }
@@ -1029,8 +1108,14 @@ namespace SpatialSwitch
         /// <summary>Device/format discovery, first-start adoption, self-heal, then regular polling.</summary>
         void InitAfterStartup()
         {
+            try { Init(); }
+            catch (Exception ex) { Log.Write("start error: " + ex); timer.Start(); }
+        }
+
+        void Init()
+        {
             PopulateDevices();
-            PopulateFormats();
+            if (startupRetries == 0) PopulateFormats();
             if (!Svv.Available)
             {
                 Log.Write("SoundVolumeView.exe is missing next to SpatialSwitch.exe - switching disabled");
@@ -1047,7 +1132,7 @@ namespace SpatialSwitch
             {
                 Log.Write("device '" + s.DeviceId + "' not reported yet - retrying in 2 s"); Later(2000, InitAfterStartup); return;
             }
-            RefreshStatus(true);
+            RefreshStatus(false);
             StartChecks();
             Poll();
             timer.Start();
@@ -1105,13 +1190,14 @@ namespace SpatialSwitch
         void ShowWindow()
         {
             Show(); ShowInTaskbar = true; WindowState = FormWindowState.Normal; Activate(); Update();
-            PopulateDevices(); PopulateFormats(); RefreshStatus(true);
+            PopulateDevices(); PopulateFormats(); RefreshStatus(false);
         }
 
         /// <summary>Finds the saved output in a fresh device list (see DeviceFinder), sets device/current/substitute, and saves
         /// its new name or endpoint ID if one of them changed.</summary>
         AudioDevice Locate(List<AudioDevice> present)
         {
+            listEmpty = present.Count == 0;
             var m = DeviceFinder.Find(present, s.DeviceItemId, s.DeviceId, s.DeviceSubstituteId, Endpoints.StateOf);
             string note = "";
             if (m.Device == null) note = "output '" + s.DeviceId + "' not found: " + m.Note;
@@ -1167,18 +1253,21 @@ namespace SpatialSwitch
             bool sent = Svv.SetSpatial(target, format);
             device = Svv.RenderDevices().FirstOrDefault(d => d.Target == target.Target);
             string after = device == null ? null : device.SpatialGuid;
-            bool ok, changed = after != null && after != before;
+            bool ok, unnamed = false;
             if (!sent || after == null) ok = false;
             else if (string.IsNullOrEmpty(format)) ok = after == "";
             else if (after == "") ok = false;
-            else if (Formats.Same(after, format) || changed) ok = true;
-            // unchanged and the device's GUID has no name yet: if the requested name has no known GUID either, the device was
-            // most likely already on it - nothing proves a failure, so don't warn (but don't learn the pair from a guess)
-            else ok = !format.StartsWith("{") && !Formats.IsKnownName(format) && Formats.FromGuid(after).StartsWith("{");
-            if (ok && changed && !string.IsNullOrEmpty(format) && !format.StartsWith("{"))
+            else if (Formats.Same(after, format)) ok = true;
+            // some other format we know: a failure, unless only a part of its name was typed (SoundVolumeView accepts that)
+            else if (Formats.IsKnownGuid(after)) ok = Formats.FromGuid(after).IndexOf(format, StringComparison.OrdinalIgnoreCase) >= 0;
+            // a GUID without a name, requested by a name without a GUID: nothing contradicts it, so assume they belong together
+            else ok = unnamed = !format.StartsWith("{") && !Formats.IsKnownName(format);
+            // ... and remember the pair only if the switch visibly did something
+            if (unnamed && after != before)
             {
                 Formats.Learn(after, format);
-                if (!s.LearnedFormats.Any(x => string.Equals(x.Guid, after, StringComparison.OrdinalIgnoreCase))) { s.LearnedFormats.Add(new FormatGuid { Guid = after, Name = format }); s.Save(); }
+                s.LearnedFormats.RemoveAll(x => string.Equals(x.Guid, after, StringComparison.OrdinalIgnoreCase));
+                s.LearnedFormats.Add(new FormatGuid { Guid = after, Name = format }); s.Save();
             }
             deviceQueried = true;
             current = after == null ? null : Formats.FromGuid(after);
@@ -1221,8 +1310,8 @@ namespace SpatialSwitch
             if (e.Index < 0 || e.Index >= lstApps.Items.Count) return;
             string name = (string)lstApps.Items[e.Index];
             bool selected = (e.State & DrawItemState.Selected) != 0, focused = lstApps.Focused;
-            Color bg = !selected ? lstApps.BackColor : focused ? SystemColors.Highlight : Color.FromArgb(0xE4, 0xE4, 0xEA);
-            Color fg = selected && focused ? SystemColors.HighlightText : Ui.Ink;
+            Color bg = !selected ? lstApps.BackColor : focused ? SystemColors.Highlight : SystemColors.Control;
+            Color fg = !selected ? Ui.Ink : focused ? SystemColors.HighlightText : SystemColors.ControlText;
             using (var b = new SolidBrush(bg)) e.Graphics.FillRectangle(b, e.Bounds);
             var box = new Rectangle(e.Bounds.X + Ui.S(8), e.Bounds.Y, e.Bounds.Width - Ui.S(16), e.Bounds.Height);
             const TextFormatFlags f = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
@@ -1266,6 +1355,7 @@ namespace SpatialSwitch
                     string format = owed;
                     Log.Write("output is back -> applying " + Formats.Label(format));
                     Apply(format);
+                    if (device == null) owed = format;
                     if (overrideActive) Hold();
                 }
                 else if (overrideActive && s.WatchingEnabled && held != null && held.Target != device.Target)
@@ -1308,9 +1398,11 @@ namespace SpatialSwitch
             if (populating) return;
             string act = Formats.FromLabel(cboActive.Text), res = Formats.FromLabel(cboRestore.Text);
             bool actChanged = !string.Equals(act, s.ActiveFormat, StringComparison.Ordinal);
-            bool resChanged = !string.Equals(res, s.RestoreFormat, StringComparison.Ordinal) || s.RestoreFormatUnset;
+            bool resChanged = !string.Equals(res, s.RestoreFormat, StringComparison.Ordinal);
             if (!actChanged && !resChanged) return;
-            s.ActiveFormat = act; s.RestoreFormat = res; s.RestoreFormatUnset = false; s.Save();
+            s.ActiveFormat = act; s.RestoreFormat = res;
+            if (resChanged) s.RestoreFormatUnset = false;   // otherwise a pending first-start adoption stays pending
+            s.Save();
             Log.Write("formats set: while running " + Formats.Label(act) + ", otherwise " + Formats.Label(res));
             if (s.WatchingEnabled && Svv.Available && !string.IsNullOrEmpty(s.DeviceId))
             {
@@ -1354,7 +1446,7 @@ namespace SpatialSwitch
         {
             try
             {
-                using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                using (var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
                 {
                     string cmd = "\"" + Application.ExecutablePath + "\" --tray";
                     if (!string.IsNullOrEmpty(Settings.DirOverride))
@@ -1363,8 +1455,8 @@ namespace SpatialSwitch
                         string dirArg = Settings.DirOverride.EndsWith("\\") ? Settings.DirOverride + "." : Settings.DirOverride;
                         cmd += " --settings \"" + dirArg + "\"";
                     }
-                    if (s.StartWithWindows) k.SetValue("SpatialSwitch", cmd);
-                    else k.DeleteValue("SpatialSwitch", false);
+                    if (s.StartWithWindows) k.SetValue(Program.Name, cmd);
+                    else k.DeleteValue(Program.Name, false);
                 }
             }
             catch (Exception ex) { Log.Write("autostart: " + ex.Message); }
@@ -1372,13 +1464,12 @@ namespace SpatialSwitch
 
         static string StripExe(string w) { return w.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? w.Substring(0, w.Length - 4) : w; }
 
-        /// <summary>Watched entries whose process is running right now (one process-list scan).</summary>
+        /// <summary>Watched entries whose process is running right now.</summary>
         List<string> RunningWatched()
         {
             var result = new List<string>();
             if (s.WatchedProcesses.Count == 0) return result;
-            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var p in Process.GetProcesses()) { try { names.Add(p.ProcessName); } catch { } finally { p.Dispose(); } }
+            var names = ProcessList.Names();
             foreach (var w in s.WatchedProcesses) if (names.Contains(StripExe(w))) result.Add(w);
             return result;
         }
@@ -1393,13 +1484,16 @@ namespace SpatialSwitch
 
         void PollCore()
         {
+            if (sessionEnding) return;
             var now = RunningWatched();
             if (!now.SequenceEqual(running)) { running = now; lstApps.Invalidate(); UpdateState(); }
             if (!Svv.Available || string.IsNullOrEmpty(s.DeviceId)) return;
             bool look = Endpoints.TakeChange(1500);
-            // without notifications, look for a missing output once a minute instead
-            if (!look && !Endpoints.Watching && device == null && unchecked(Environment.TickCount - lastLook) > 60000) { look = true; lastLook = Environment.TickCount; }
-            if (look) DevicesChanged();
+            if (look || (device != null && owed == null)) lookDelay = FirstLook;
+            // Windows tells us about changes, but not when a query failed: with a switch outstanding, or nothing known about the
+            // output, look again by ourselves - soon at first, then less and less often
+            else if ((owed != null || listEmpty || !Endpoints.Watching) && unchecked(Environment.TickCount - lastLook) > lookDelay) { look = true; lookDelay = Math.Min(lookDelay * 2, MaxLook); }
+            if (look) { lastLook = Environment.TickCount; DevicesChanged(); }
             if (!s.WatchingEnabled) return;
             bool any = running.Count > 0;
             if (any && !overrideActive)
@@ -1407,7 +1501,7 @@ namespace SpatialSwitch
                 Log.Write("watched program detected (" + string.Join(", ", running) + ") -> applying active format " + Formats.Label(s.ActiveFormat));
                 held = null;
                 Apply(s.ActiveFormat);
-                if (device == null) owed = s.ActiveFormat;
+                if (device == null) Owe(s.ActiveFormat);
                 overrideActive = true;      // edge-triggered: one attempt per transition, never a retry storm
                 Hold();
                 UpdateState();
@@ -1416,11 +1510,14 @@ namespace SpatialSwitch
             {
                 Log.Write("watched programs gone -> applying restore format " + Formats.Label(s.RestoreFormat));
                 Apply(s.RestoreFormat);
-                if (device == null && held != null) owed = s.RestoreFormat;
+                if (device == null && held != null) Owe(s.RestoreFormat);
                 overrideActive = false; held = null;
                 UpdateState();
             }
         }
+
+        /// <summary>The output could not be reached: apply this format as soon as it can.</summary>
+        void Owe(string format) { owed = format; lastLook = Environment.TickCount; lookDelay = FirstLook; }
 
         /// <summary>Remembers which output the override is on (the first one counts for the format it had before).</summary>
         void Hold()
@@ -1543,6 +1640,13 @@ namespace SpatialSwitch
 
     public static class Program
     {
+        /// <summary>Prefix of the mutex and events (the installer knows them) and name of the Run entry; tests must not meet the real app.</summary>
+#if TEST
+        public const string Name = "SpatialSwitchTest";
+#else
+        public const string Name = "SpatialSwitch";
+#endif
+
         /// <summary>Breadcrumb in %TEMP% written before anything else, so a start that never reaches the log is still visible.</summary>
         public static void Breadcrumb(string what)
         {
@@ -1561,7 +1665,7 @@ namespace SpatialSwitch
             Breadcrumb("main: args='" + string.Join(" ", args) + "' dir=" + Settings.Dir + " settingsFile=" + (File.Exists(Settings.FilePath) ? "found" : "MISSING") + " cwd=" + Environment.CurrentDirectory);
             bool quit = args.Any(a => a.Equals("--quit", StringComparison.OrdinalIgnoreCase));
             bool created;
-            using (var mx = new Mutex(true, "SpatialSwitch_SingleInstance", out created))
+            using (var mx = new Mutex(true, Name + "_SingleInstance", out created))
             {
                 Breadcrumb("single-instance mutex created=" + created);
                 if (quit)
@@ -1569,16 +1673,25 @@ namespace SpatialSwitch
                     // used by the installer and uninstaller: ask the running instance to quit (it restores the format) and
                     // wait until it has released the mutex, so its files can be replaced
                     if (created) return;
-                    try { EventWaitHandle.OpenExisting("SpatialSwitch_Quit").Set(); } catch { return; }
+                    // the event appears a moment after the mutex when the other instance is only just starting
+                    for (int i = 0; ; i++)
+                    {
+                        try { EventWaitHandle.OpenExisting(Name + "_Quit").Set(); break; }
+                        catch { if (i == 20) return; Thread.Sleep(250); }
+                    }
                     try { mx.WaitOne(15000); } catch (AbandonedMutexException) { }
                     return;
                 }
                 if (!created)
                 {
                     // second launch (e.g. a shortcut) just asks the running instance to show its window
-                    try { EventWaitHandle.OpenExisting("SpatialSwitch_Show").Set(); } catch { }
+                    try { EventWaitHandle.OpenExisting(Name + "_Show").Set(); } catch { }
                     return;
                 }
+                // a tray app has nobody in front of it: log what went wrong and keep watching instead of showing an error box
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += (o, e) => Log.Write("ERROR: " + e.Exception);
+                AppDomain.CurrentDomain.UnhandledException += (o, e) => Log.Write("CRASH: " + e.ExceptionObject);
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Log.Write("start v" + Assembly.GetExecutingAssembly().GetName().Version + " " + string.Join(" ", args));

@@ -64,8 +64,9 @@ Source: "{#SourcePath}..\third_party\NOTICE.md"; DestDir: "{app}"; DestName: "TH
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 
 [Run]
-; first install: open the window so the program list can be filled in
-Filename: "{app}\{#AppExe}"; Description: "{cm:StartApp}"; Flags: nowait postinstall; Check: not WasRunning
+; first install: open the window so the program list can be filled in. Not for a silent update (winget upgrade) of a copy that
+; was not running: nobody asked for a window then
+Filename: "{app}\{#AppExe}"; Description: "{cm:StartApp}"; Flags: nowait postinstall; Check: OfferStart
 ; update of a running copy: bring it back the way it was, in the tray
 Filename: "{app}\{#AppExe}"; Parameters: "--tray"; Flags: nowait; Check: WasRunning
 
@@ -75,11 +76,16 @@ Type: files; Name: "{app}\spatialswitch.log"
 
 [Code]
 var
-  AppWasRunning: Boolean;
+  AppWasRunning, WasInstalled: Boolean;
 
 function WasRunning: Boolean;
 begin
   Result := AppWasRunning;
+end;
+
+function OfferStart: Boolean;
+begin
+  Result := not AppWasRunning and not (WizardSilent and WasInstalled);
 end;
 
 { Asks a running SpatialSwitch (any copy - only named kernel objects are used) to quit and waits until it has. }
@@ -93,6 +99,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  WasInstalled := RegKeyExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F941681-B5AB-408E-ACF5-1CEA29D0DAA4}_is1');
   AppWasRunning := CheckForMutexes('SpatialSwitch_SingleInstance');
   if AppWasRunning then
   begin
@@ -102,16 +109,12 @@ begin
   Result := '';
 end;
 
-function InitializeUninstall: Boolean;
-begin
-  QuitRunning(ExpandConstant('{app}\{#AppExe}'));
-  Result := True;
-end;
-
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   RunKey, Cmd, Data: String;
 begin
+  { not in InitializeUninstall: that runs before "are you sure?", and answering No must leave the app running }
+  if CurUninstallStep = usUninstall then QuitRunning(ExpandConstant('{app}\{#AppExe}'));
   if CurUninstallStep <> usPostUninstall then Exit;
   RunKey := 'Software\Microsoft\Windows\CurrentVersion\Run';
   { the app writes its own Run entry; remove it only if it points at this installation }

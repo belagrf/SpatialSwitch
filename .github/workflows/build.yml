@@ -1,4 +1,4 @@
-# Builds SpatialSwitch.exe, the portable zip and the installer on every push and pull request.
+# Tests, builds SpatialSwitch.exe, the portable zip and the installer on every push and pull request, and tests the installer.
 # A pushed tag vX.Y.Z publishes them as the GitHub release vX.Y.Z (notes from docs/release-notes-vX.Y.Z.md).
 name: build
 
@@ -10,13 +10,18 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+
+      - name: Test (fake outputs)
+        shell: pwsh
+        run: ./tests/run.ps1
 
       - name: Build exe, portable zip and installer
         shell: pwsh
@@ -24,32 +29,29 @@ jobs:
           $expect = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '' }
           ./scripts/package.ps1 -ExpectVersion $expect
 
-      # catches crash-on-start regressions before anything is published: start hidden with a throwaway settings
-      # folder, check it is still running, ask it to quit, and require a clean start and stop in its log
-      - name: Smoke test (start hidden, then --quit)
+      # the real installer on a real (if silent) Windows: install, update while running, update while not running, uninstall
+      - name: Test installer
         shell: pwsh
-        run: |
-          $cfg = Join-Path $env:RUNNER_TEMP 'spatialswitch-smoke'
-          $exe = (Resolve-Path bin/SpatialSwitch.exe).Path
-          $app = Start-Process $exe -ArgumentList '--tray', '--settings', $cfg -PassThru
-          Start-Sleep -Seconds 8
-          if ($app.HasExited) { throw "SpatialSwitch exited right after starting (exit code $($app.ExitCode))" }
-          $quit = Start-Process $exe -ArgumentList '--quit' -PassThru
-          $quit.WaitForExit(30000) | Out-Null
-          if (-not $app.WaitForExit(30000)) { Stop-Process -Id $app.Id -Force; throw 'SpatialSwitch did not quit on --quit' }
-          $log = Join-Path $cfg 'spatialswitch.log'
-          Get-Content $log
-          if (-not (Select-String -Path $log -Pattern '  start v' -Quiet)) { throw 'no start line in the log' }
-          if (-not (Select-String -Path $log -Pattern '  stop$' -Quiet)) { throw 'no clean stop in the log' }
-          if (Select-String -Path $log -Pattern 'poll error|failed:' -Quiet) { throw 'errors in the log' }
+        run: ./tests/installer.ps1
 
       - uses: actions/upload-artifact@v7
         with:
           name: SpatialSwitch
           path: dist/*
 
-      - name: Publish release
-        if: github.ref_type == 'tag'
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: SpatialSwitch
+          path: dist
+      - name: Publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

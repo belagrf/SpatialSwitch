@@ -13,6 +13,12 @@ $root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'bin'
 $dist = Join-Path $root 'dist'
 
+# The SoundVolumeView package we tested and hand on to others. NirSoft replaces the file in place, so a mismatch normally
+# means a new version: check its changes, run tests\run.ps1, try it on a real output, then update version and hash here.
+# (winget-pkgs records the same hash under manifests/n/NirSoft/SoundVolumeView/2.53 for comparison.)
+$svvTested = '2.53'
+$svvSha256 = 'EE2C45553FB9FB31B71DB88B537C18E25C1A387A4A9009D081BDB38265C68E1F'
+
 if (-not $SkipBuild) {
     & cmd /c "`"$root\scripts\build.cmd`""
     if ($LASTEXITCODE) { throw 'build failed' }
@@ -23,6 +29,8 @@ if (-not (Test-Path $svvZip)) {
     & cmd /c "`"$root\scripts\get-soundvolumeview.cmd`""
     if ($LASTEXITCODE) { throw 'SoundVolumeView download failed' }
 }
+$hash = (Get-FileHash $svvZip -Algorithm SHA256).Hash
+if ($hash -ne $svvSha256) { throw "bin\soundvolumeview-x64.zip is not the tested version $svvTested (SHA-256 $hash) - see the note at the top of this script" }
 # NirSoft's license: redistribute only with all files of the package, unmodified - so take the list from the zip itself
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead($svvZip)
@@ -30,7 +38,8 @@ try { $svvFiles = @($zip.Entries | Where-Object { $_.Name } | ForEach-Object { $
 $expected = @('SoundVolumeView.exe', 'SoundVolumeView.chm', 'readme.txt')
 $extra = @($svvFiles | Where-Object { $expected -notcontains $_ })
 if ($extra) { throw "the SoundVolumeView package now also contains: $($extra -join ', ') - add it to installer\SpatialSwitch.iss" }
-foreach ($f in $svvFiles) { if (-not (Test-Path (Join-Path $bin $f))) { throw "bin\$f is missing - run scripts\get-soundvolumeview.cmd" } }
+# what gets packaged is exactly what the verified zip contains, whatever bin\ held before
+Expand-Archive $svvZip -DestinationPath $bin -Force
 
 $vi = (Get-Item (Join-Path $bin 'SpatialSwitch.exe')).VersionInfo
 $version = '{0}.{1}.{2}' -f $vi.FileMajorPart, $vi.FileMinorPart, $vi.FileBuildPart
